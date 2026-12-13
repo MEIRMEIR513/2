@@ -1,0 +1,486 @@
+// Remote Browser: multi-tab CDP + WebSocket/HTTP transport + optional PulseAudio loopback.
+// Fixes: no-sleep tabs, higher JPEG quality, smoother HTTP polling, folder selection,
+//        file-chooser cancel, audio X-Accel-Buffering + silence prime + cap.
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn, execFileSync } = require('child_process');
+const WebSocket = require('ws');
+
+const PORT = Number(process.env.PORT || 8077);
+const CDP_PORT = 9222;
+const W = 1280, H = 800;
+const TOKEN = process.env.TOKEN || crypto.randomBytes(16).toString('hex');
+const HOME = process.env.HOME;
+const PROFILE = process.env.PROFILE_DIR || path.join(HOME, 'rb-profile');
+const PROXY = process.env.PROXY;
+const TZ_NAME = process.env.TZ_NAME || 'Asia/Jerusalem';
+const LANG_TAG = process.env.LANG_TAG || 'he-IL';
+const LANG_BASE = LANG_TAG.split('-')[0];
+const REQUIRE_TOKEN = process.env.REQUIRE_TOKEN === '1';
+const JPEG_QUALITY = Number(process.env.JPEG_QUALITY || 80);
+const RING_SIZE = Number(process.env.RING_SIZE || 80);
+
+function findChrome() {
+  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+  const b = path.join(HOME, 'browser', 'chrome');
+  for (const d of fs.existsSync(b) ? fs.readdirSync(b) : []) {
+    const p = path.join(b, d, 'chrome-linux64', 'chrome');
+    if (fs.existsSync(p)) return p;
+  }
+  throw Error('Chrome not found. Run start.sh.');
+}
+
+// ---------- audio (PulseAudio + FFmpeg) ----------
+let audioAvailable = false, audioProc = null, audioBuffer = Buffer.alloc(0);
+if (process.env.ENABLE_AUDIO !== '0') {
+  try {
+    // Kill any stale daemon, then start fresh so a recycled Cloud Shell session
+    // does not leave audio dead after the first run.
+    try { execFileSync('pulseaudio', ['--kill'], { stdio: 'ignore', timeout: 3000 }); } catch {}
+    execFileSync('pulseaudio', ['--start', '--exit-idle-time=-1', '--disallow-module-loading'], { stdio: 'ignore', timeout: 5000 });
+    try { execFileSync('pactl', ['load-module', 'module-null-sink', 'sink_name=rb_sink'], { stdio: 'ignore', timeout: 3000 }); } catch {}
+    execFileSync('pactl', ['set-default-sink', 'rb_sink'], { stdio: 'ignore', timeout: 3000 });
+    audioAvailable = true;
+    console.log('[audio] PulseAudio started, sink rb_sink is default');
+  } catch (e) { console.warn('[audio] disabled:', e.message); }
+}
+
+// ---------- launch Chrome ----------
+const args = [
+  '--remote-debugging-port=' + CDP_PORT,
+  '--remote-debugging-address=127.0.0.1',
+  '--user-data-dir=' + PROFILE,
+  '--window-size=' + W + ',' + H,
+  '--no-sandbox', '--disable-dev-shm-usage',
+  '--lang=' + LANG_TAG,
+  '--no-first-run', '--no-default-browser-check',
+  '--autoplay-policy=no-user-gesture-required',
+  // --- Prevent Chrome from throttling / sleeping background tabs ---
+  '--disable-background-timer-throttling',
+  '--disable-backgrounding-occluded-windows',
+  '--disable-renderer-backgrounding',
+  '--disable-features=CalculateNativeWinOcclusion,BackgroundOcclusionWindowTracker',
+];
+if (process.env.WEBGL === '1') args.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist');
+else args.push('--disable-gpu');
+if (PROXY) args.push('--proxy-server=' + PROXY);
+args.push('about:blank');
+
+const chrome = spawn(findChrome(), args, { stdio: ['ignore', 'ignore', 'inherit'] });
+chrome.on('exit', c => { console.error('Chrome exited', c); process.exit(1); });
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { try { chrome.kill(); } catch {} process.exit(0); });
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- CDP ----------
+let cdp, msgId = 0, activeTabId = null, latest = { seq: 0, url: '' };
+const pending = new Map(), tabs = new Map(), clients = new Set(), audioStreams = new Set();
+const ring = new Map(), waiters = new Set();
+let pendingFileChooser = null;
+
+function cdpSend(method, params, sessionId) {
+  return new Promise((resolve, reject) => {
+    const id = ++msgId;
+    pending.set(id, { resolve, reject });
+    const m = { id, method, params: params || {} };
+    if (sessionId) m.sessionId = sessionId;
+    try { cdp.send(JSON.stringify(m)); } catch (e) { pending.delete(id); reject(e); }
+  });
+}
+
+function tabList() {
+  return Array.from(tabs.values()).map(t => ({
+    id: t.id, title: t.title || 'כרטיסייה חדשה', url: t.url || 'about:blank', active: t.id === activeTabId
+  }));
+}
+
+function state() {
+  const s = JSON.stringify({
+    type: 'state', tabs: tabList(), activeTabId, audioAvailable,
+    fileChooser: pendingFileChooser ? { mode: pendingFileChooser.mode, isDirectory: pendingFileChooser.isDirectory } : null
+  });
+  for (const c of clients) if (c.readyState === 1) c.send(s);
+}
+
+function sendFrame(res, b) {
+  res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
+  res.end(b);
+}
+
+const clipboardQueue = [];
+function publishClipboard(text) {
+  text = String(text || '');
+  if (!text) return;
+  const msg = JSON.stringify({ type: 'clipboard', text });
+  let delivered = false;
+  for (const c of clients) if (c.readyState === 1) { c.send(msg); delivered = true; }
+  if (!delivered) {
+    clipboardQueue.push({ text, at: Date.now() });
+    while (clipboardQueue.length > 20) clipboardQueue.shift();
+  }
+}
+
+function onEvent(m) {
+  const sid = m.sessionId;
+  const tab = Array.from(tabs.values()).find(t => t.sessionId === sid);
+
+  if (m.method === 'Runtime.bindingCalled' && m.params.name === '__rbClipboardWrite') {
+    try {
+      const data = JSON.parse(m.params.payload || '{}');
+      if (data.text) publishClipboard(data.text);
+    } catch (e) { console.warn('[clipboard]', e.message); }
+  }
+  else if (m.method === 'Page.screencastFrame') {
+    const p = m.params, jpeg = Buffer.from(p.data, 'base64');
+    if (tab && tab.id === activeTabId) {
+      const seq = ++latest.seq;
+      for (const c of clients) if (c.readyState === 1 && c.bufferedAmount < 1500000) c.send(Buffer.concat([Buffer.from([0]), jpeg]), { binary: true });
+      const h = Buffer.alloc(4); h.writeUInt32BE(seq);
+      ring.set(seq, Buffer.concat([h, jpeg]));
+      ring.delete(seq - RING_SIZE);
+      for (const w of Array.from(waiters)) if (w.k <= seq) {
+        clearTimeout(w.timer); waiters.delete(w);
+        sendFrame(w.res, ring.get(w.k) || ring.get(seq));
+      }
+    }
+    cdpSend('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {});
+  }
+  else if (m.method === 'Page.frameNavigated' && !m.params.frame.parentId && tab) {
+    tab.url = m.params.frame.url;
+    if (tab.id === activeTabId) latest.url = tab.url;
+    state();
+  }
+  else if (m.method === 'Page.loadEventFired' && tab) {
+    cdpSend('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, sid)
+      .then(r => { tab.title = r.result && r.result.value || tab.title; state(); })
+      .catch(() => {});
+  }
+  else if (m.method === 'Page.javascriptDialogOpening') {
+    cdpSend('Page.handleJavaScriptDialog', { accept: true }, sid).catch(() => {});
+  }
+  else if (m.method === 'Page.fileChooserOpened' && tab) {
+    const backendNodeId = m.params.backendNodeId, mode = m.params.mode || 'selectSingle';
+    cdpSend('DOM.describeNode', { backendNodeId }, sid).then(d => {
+      const attrs = d.node && d.node.attributes || [];
+      const isDirectory = mode === 'selectFolder' || attrs.includes('webkitdirectory') || attrs.includes('directory');
+      pendingFileChooser = { sessionId: sid, backendNodeId, mode, isDirectory };
+      for (const c of clients) if (c.readyState === 1) c.send(JSON.stringify({ type: 'fileChooser', mode, isDirectory }));
+      state();
+    }).catch(e => console.warn('[file chooser]', e.message));
+  }
+}
+
+async function setupTab(targetId) {
+  if (tabs.has(targetId)) return tabs.get(targetId);
+  const a = await cdpSend('Target.attachToTarget', { targetId, flatten: true });
+  const t = { id: targetId, sessionId: a.sessionId, title: 'כרטיסייה חדשה', url: 'about:blank' };
+  tabs.set(targetId, t);
+  const sid = t.sessionId;
+  await cdpSend('Page.enable', {}, sid);
+  await cdpSend('Page.setInterceptFileChooserDialog', { enabled: true }, sid).catch(() => {});
+  await cdpSend('Runtime.enable', {}, sid);
+  await cdpSend('Runtime.addBinding', { name: '__rbClipboardWrite' }, sid).catch(() => {});
+  await cdpSend('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false }, sid);
+  await cdpSend('Emulation.setTimezoneOverride', { timezoneId: TZ_NAME }, sid).catch(() => {});
+  await cdpSend('Emulation.setLocaleOverride', { locale: LANG_TAG }, sid).catch(() => {});
+  await cdpSend('Page.addScriptToEvaluateOnNewDocument', { source: `(()=>{window.open=(u)=>{if(u)location.href=u;return null};document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[target]');if(a)a.target='_self'},true);const send=t=>{try{if(typeof t==='string'&&t)window.__rbClipboardWrite(JSON.stringify({text:t}));}catch{}};try{const c=navigator.clipboard;if(c&&typeof c.writeText==='function'){const native=c.writeText.bind(c);Object.defineProperty(c,'writeText',{configurable:true,value:function(t){send(String(t));return native(t);}});}if(c&&typeof c.write==='function'){const nativeWrite=c.write.bind(c);Object.defineProperty(c,'write',{configurable:true,value:function(items){try{for(const item of items||[]){if(item.types&&item.types.includes('text/plain'))item.getType('text/plain').then(blob=>blob.text()).then(send).catch(()=>{});}}catch{}return nativeWrite(items);}});}}catch{}document.addEventListener('copy',e=>{setTimeout(()=>{try{const t=e.clipboardData&&e.clipboardData.getData('text/plain');if(t)send(t);else{const sel=String(window.getSelection()||'');if(sel)send(sel);}}catch{}},0);},true);})();` }, sid);
+  return t;
+}
+
+async function stopCast(t) { if (t) await cdpSend('Page.stopScreencast', {}, t.sessionId).catch(() => {}); }
+
+async function activate(id) {
+  const t = tabs.get(id);
+  if (!t) return;
+  if (activeTabId && activeTabId !== id) await stopCast(tabs.get(activeTabId));
+  activeTabId = id;
+  latest.url = t.url || '';
+  await cdpSend('Page.startScreencast', { format: 'jpeg', quality: JPEG_QUALITY, maxWidth: W, maxHeight: H, everyNthFrame: 1 }, t.sessionId).catch(() => {});
+  state();
+}
+
+function normaliseUrl(s) {
+  s = String(s || '').trim();
+  if (!s) return 'about:blank';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
+  if (!/\s/.test(s) && s.includes('.')) return 'https://' + s;
+  return 'https://www.google.com/search?q=' + encodeURIComponent(s);
+}
+
+async function handle(m, client) {
+  const t = tabs.get(activeTabId), sid = t && t.sessionId;
+  switch (m.t) {
+    case 'newTab': {
+      const r = await cdpSend('Target.createTarget', { url: m.url ? normaliseUrl(m.url) : 'about:blank' });
+      const nt = await setupTab(r.targetId);
+      await activate(nt.id);
+      break;
+    }
+    case 'selectTab': await activate(m.id); break;
+    case 'closeTab': {
+      if (!tabs.has(m.id)) break;
+      const was = activeTabId === m.id;
+      tabs.delete(m.id);
+      await cdpSend('Target.closeTarget', { targetId: m.id }).catch(() => {});
+      if (was) {
+        const n = Array.from(tabs.values())[0];
+        if (n) await activate(n.id);
+        else {
+          const r = await cdpSend('Target.createTarget', { url: 'about:blank' });
+          const nt = await setupTab(r.targetId);
+          await activate(nt.id);
+        }
+      } else state();
+      break;
+    }
+    case 'nav': if (sid) await cdpSend('Page.navigate', { url: normaliseUrl(m.url) }, sid); break;
+    case 'reload': if (sid) await cdpSend('Page.reload', {}, sid); break;
+    case 'back': case 'forward': if (sid) {
+      const h = await cdpSend('Page.getNavigationHistory', {}, sid);
+      const e = h.entries[h.currentIndex + (m.t === 'back' ? -1 : 1)];
+      if (e) await cdpSend('Page.navigateToHistoryEntry', { entryId: e.id }, sid);
+    } break;
+    case 'mouse': if (sid) await cdpSend('Input.dispatchMouseEvent', { type: m.type, x: m.x, y: m.y, button: m.button, buttons: m.buttons | 0, clickCount: m.clickCount | 0, modifiers: m.mods | 0 }, sid); break;
+    case 'wheel': if (sid) await cdpSend('Input.dispatchMouseEvent', { type: 'mouseWheel', x: m.x, y: m.y, deltaX: m.dx, deltaY: m.dy }, sid); break;
+    case 'key': if (sid) {
+      const p = { type: m.dir === 'up' ? 'keyUp' : (m.text ? 'keyDown' : 'rawKeyDown'), key: m.key, code: m.code, windowsVirtualKeyCode: m.vk | 0, nativeVirtualKeyCode: m.vk | 0, modifiers: m.mods | 0 };
+      if (m.text && m.dir === 'down') { p.text = m.text; p.unmodifiedText = m.text; }
+      if (m.cmd) p.commands = [m.cmd];
+      await cdpSend('Input.dispatchKeyEvent', p, sid);
+    } break;
+    case 'text': if (sid) await cdpSend('Input.insertText', { text: String(m.text || '') }, sid); break;
+    // --- Cancel the pending file chooser so the picker does not reopen on state poll ---
+    case 'cancelFileChooser':
+      pendingFileChooser = null;
+      state();
+      break;
+  }
+}
+
+async function connectCdp() {
+  let url;
+  for (let i = 0; i < 60 && !url; i++) {
+    try { url = (await (await fetch('http://127.0.0.1:' + CDP_PORT + '/json/version')).json()).webSocketDebuggerUrl; } catch {}
+    if (!url) await sleep(500);
+  }
+  if (!url) throw Error('Chrome DevTools unavailable');
+  cdp = new WebSocket(url, { perMessageDeflate: false });
+  await new Promise((r, j) => { cdp.once('open', r); cdp.once('error', j); });
+  cdp.on('message', raw => {
+    const m = JSON.parse(raw);
+    if (m.id) {
+      const p = pending.get(m.id); pending.delete(m.id);
+      if (p) m.error ? p.reject(Error(m.error.message)) : p.resolve(m.result);
+    } else onEvent(m);
+  });
+  const all = await cdpSend('Target.getTargets', {});
+  const page = all.targetInfos.find(x => x.type === 'page');
+  const t = await setupTab(page.targetId);
+  await activate(t.id);
+  await cdpSend('Target.setDiscoverTargets', { discover: true });
+
+  // Start FFmpeg audio capture
+  if (audioAvailable) {
+    audioProc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'pulse', '-i', 'rb_sink.monitor', '-ac', '2', '-ar', '48000', '-f', 's16le', '-acodec', 'pcm_s16le', 'pipe:1'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    audioProc.stdout.on('data', b => {
+      audioBuffer = Buffer.concat([audioBuffer, b]);
+      // Cap buffer to prevent memory bloat when no clients are consuming
+      if (audioBuffer.length > 200000) audioBuffer = audioBuffer.subarray(audioBuffer.length - 200000);
+      while (audioBuffer.length >= 3840) {
+        const f = audioBuffer.subarray(0, 3840);
+        audioBuffer = audioBuffer.subarray(3840);
+        const packet = Buffer.concat([Buffer.from([1]), f]);
+        for (const c of clients) if (c.readyState === 1 && c.bufferedAmount < 250000) c.send(packet, { binary: true });
+        for (const out of audioStreams) {
+          if (out.destroyed || out.writableEnded) { audioStreams.delete(out); continue; }
+          if (out.writableLength < 256000) out.write(f);
+        }
+      }
+    });
+    audioProc.on('exit', c => { if (c) { audioAvailable = false; state(); console.warn('[audio] ffmpeg exited', c); } });
+    audioProc.on('error', e => { audioAvailable = false; state(); console.warn('[audio] ffmpeg:', e.message); });
+    console.log('[audio] ffmpeg started, streaming PCM s16le 48kHz stereo');
+  }
+}
+
+const authed = req => !REQUIRE_TOKEN || new URL(req.url, 'http://x').searchParams.get('token') === TOKEN;
+
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x'), p = u.pathname;
+  if (!authed(req)) { res.writeHead(403); return res.end('Forbidden'); }
+
+  // File listing for remote file picker
+  if (req.method === 'GET' && p.endsWith('/files')) {
+    try {
+      const dir = path.resolve(u.searchParams.get('path') || '/'), st = fs.statSync(dir);
+      if (!st.isDirectory()) throw Error('Not a directory');
+      const entries = fs.readdirSync(dir, { withFileTypes: true }).map(d => {
+        const full = path.join(dir, d.name);
+        let size = 0;
+        try { if (d.isFile()) size = fs.statSync(full).size; } catch {}
+        return { name: d.name, path: full, directory: d.isDirectory(), size };
+      }).sort((a, b) => (b.directory - a.directory) || a.name.localeCompare(b.name));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({ path: dir, parent: path.dirname(dir), entries }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({ error: e.message }));
+    }
+  }
+
+  // File selection submission
+  if (req.method === 'POST' && p.endsWith('/choose-file')) {
+    let body = '';
+    req.on('data', d => { body += d; if (body.length > 50e6) req.destroy(); });  // 50 MB for folder uploads
+    req.on('end', async () => {
+      try {
+        const x = JSON.parse(body || '{}'), chooser = pendingFileChooser;
+        if (!chooser) throw Error('No pending file chooser');
+        let files = Array.isArray(x.files) ? x.files : [];
+        // Always honor directory selection if provided, regardless of chooser.isDirectory.
+        // This lets "Select folder" work even when the input element lacks webkitdirectory.
+        if (x.directory) {
+          const target = path.resolve(x.directory);
+          if (!fs.statSync(target).isDirectory()) throw Error('Not a directory');
+          files = [];
+          const walk = dir => {
+            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, ent.name);
+              if (ent.isDirectory()) walk(full);
+              else if (ent.isFile()) files.push(full);
+            }
+          };
+          walk(target);
+          if (!files.length) throw Error('This folder contains no files to upload');
+        }
+        for (const f of files) if (!fs.existsSync(f) || !fs.statSync(f).isFile()) throw Error('Not a file: ' + f);
+        await cdpSend('DOM.setFileInputFiles', { files, backendNodeId: chooser.backendNodeId }, chooser.sessionId);
+        const resolved = await cdpSend('DOM.resolveNode', { backendNodeId: chooser.backendNodeId }, chooser.sessionId);
+        const check = await cdpSend('Runtime.callFunctionOn', {
+          objectId: resolved.object.objectId,
+          functionDeclaration: 'function(){return {count:this.files?this.files.length:0,names:this.files?Array.from(this.files).slice(0,5).map(f=>f.name):[]}}',
+          returnByValue: true
+        }, chooser.sessionId);
+        const result = check.result && check.result.value || { count: files.length };
+        if (!result.count) throw Error('Chromium did not accept the selected files');
+        pendingFileChooser = null;
+        state();
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ selected: result.count }));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
+    return;
+  }
+
+  // State endpoint (for HTTP polling)
+  if (req.method === 'GET' && p.endsWith('/state')) {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({
+      tabs: tabList(), activeTabId, audioAvailable,
+      fileChooser: pendingFileChooser ? { mode: pendingFileChooser.mode, isDirectory: pendingFileChooser.isDirectory } : null
+    }));
+  }
+
+  // Audio stream endpoint (HTTP fallback)
+  if (req.method === 'GET' && p.endsWith('/audio')) {
+    if (!audioAvailable || !audioProc || audioProc.killed) {
+      res.writeHead(503, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+      return res.end('Audio unavailable');
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Audio-Format': 's16le; rate=48000; channels=2',
+      'X-Accel-Buffering': 'no',  // Tell nginx and similar proxies not to buffer the stream
+      'Connection': 'keep-alive'
+    });
+    // Prime the stream with one silence chunk (20 ms of zeros) so the response
+    // flushes immediately and defeats proxy buffering before real audio arrives.
+    res.write(Buffer.alloc(3840, 0));
+    audioStreams.add(res);
+    const remove = () => audioStreams.delete(res);
+    req.on('aborted', remove);
+    res.on('close', remove);
+    return;
+  }
+
+  if (req.method === 'GET' && p.endsWith('/url')) {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    return res.end(latest.url);
+  }
+
+  // Frame endpoint (HTTP fallback with long-poll)
+  if (req.method === 'GET' && p.endsWith('/frame')) {
+    const k = Number(u.searchParams.get('n')) || 0;
+    if (k === 0 && latest.seq) return sendFrame(res, ring.get(latest.seq));
+    if (k > 0 && k <= latest.seq) return sendFrame(res, ring.get(k) || ring.get(latest.seq));
+    const w = { k: k || latest.seq + 1, res };
+    w.timer = setTimeout(() => { waiters.delete(w); res.writeHead(204); res.end(); }, 15000);
+    waiters.add(w);
+    req.on('close', () => { clearTimeout(w.timer); waiters.delete(w); });
+    return;
+  }
+
+  // Clipboard endpoint (HTTP fallback)
+  if (req.method === 'GET' && p.endsWith('/clipboard')) {
+    const items = clipboardQueue.splice(0);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ items }));
+  }
+
+  // Input endpoint (HTTP fallback)
+  if (req.method === 'POST' && p.endsWith('/in')) {
+    let body = '';
+    req.on('data', d => { body += d; if (body.length > 1e6) req.destroy(); });
+    req.on('end', async () => {
+      try {
+        const x = JSON.parse(body);
+        for (const m of (Array.isArray(x) ? x : [x])) await handle(m);
+      } catch (e) { console.warn('[input]', e.message); }
+      res.writeHead(204); res.end();
+    });
+    return;
+  }
+
+  // Main page
+  if (req.method === 'GET' && (p.endsWith('/') || p.endsWith('/index.html'))) {
+    let html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    if (REQUIRE_TOKEN) html = html.replace('<head>', '<head><script>window.__RB_TOKEN__=' + JSON.stringify(TOKEN) + '</script>');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(html);
+  }
+
+  res.writeHead(404); res.end('Not found');
+});
+
+const wss = new WebSocket.Server({ noServer: true, perMessageDeflate: false });
+server.on('upgrade', (req, sock, head) => {
+  const u = new URL(req.url, 'http://x');
+  if (!u.pathname.endsWith('/ws') || !authed(req)) { sock.destroy(); return; }
+  wss.handleUpgrade(req, sock, head, ws => wss.emit('connection', ws));
+});
+wss.on('connection', ws => {
+  clients.add(ws);
+  ws.on('close', () => clients.delete(ws));
+  ws.on('error', () => clients.delete(ws));
+  ws.on('message', raw => {
+    try {
+      const x = JSON.parse(raw);
+      for (const m of (Array.isArray(x) ? x : [x])) handle(m, ws).catch(e => console.warn('[input]', e.message));
+    } catch {}
+  });
+  state();
+});
+
+connectCdp().then(() => {
+  server.listen(PORT, '127.0.0.1', () => {
+    console.log('Listening on 127.0.0.1:' + PORT + '; audio ' + (audioAvailable ? 'enabled' : 'unavailable') + '; JPEG quality ' + JPEG_QUALITY + '; ring ' + RING_SIZE);
+    if (!REQUIRE_TOKEN) console.log('WARNING: authentication is OFF.');
+  });
+}).catch(e => { console.error(e); process.exit(1); });

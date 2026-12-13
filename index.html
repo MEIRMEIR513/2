@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Remote Browser</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#111;color:#eee;font-family:system-ui,sans-serif}body{display:flex;flex-direction:column;overflow:hidden}
+#tabs{display:flex;align-items:center;gap:5px;padding:6px 8px;background:#181818;overflow-x:auto;min-height:44px}
+.tab{display:flex;align-items:center;gap:8px;max-width:220px;min-width:100px;padding:7px 10px;background:#292929;border:1px solid #383838;border-radius:8px;cursor:pointer;white-space:nowrap}.tab.active{background:#3b3b3b;border-color:#777}.name{overflow:hidden;text-overflow:ellipsis;flex:1}.close{border:0;background:transparent;color:#aaa;font-size:17px;cursor:pointer}
+#newtab{border:0;border-radius:8px;background:#333;color:#fff;padding:7px 13px;font-size:19px;cursor:pointer;flex:none}#bar{display:flex;gap:6px;padding:7px;background:#222;direction:ltr;align-items:center}
+#bar button{background:#333;color:#eee;border:0;border-radius:6px;padding:7px 11px;cursor:pointer;font-size:15px;white-space:nowrap}#url{flex:1;min-width:80px;background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding:8px 10px;font-size:15px}
+#wrap{flex:1;overflow:auto;background:#080808}canvas{display:block;width:100%;height:auto;background:#fff;outline:none}#status{font-size:11px;color:#999;padding:3px 9px;background:#181818;direction:ltr;display:flex;justify-content:space-between}
+@media(max-width:600px){#bar{gap:3px;padding:5px}#bar button{padding:7px;font-size:13px}#url{font-size:13px}.tab{min-width:85px}}
+
+#filePicker{display:none;position:fixed;inset:0;z-index:20;background:#000b;align-items:center;justify-content:center;padding:16px;direction:ltr;color:#eee}#filePicker.open{display:flex}#filePanel{width:min(720px,100%);height:min(620px,90%);background:#202020;border:1px solid #555;border-radius:12px;display:flex;flex-direction:column;overflow:hidden;font:14px system-ui}#fileHead,#fileFoot{display:flex;gap:8px;align-items:center;padding:10px;background:#292929}#filePath{flex:1;min-width:0;background:#111;color:#fff;border:1px solid #555;border-radius:6px;padding:8px}#fileList{flex:1;overflow:auto;padding:6px}#fileList button{width:100%;text-align:left;background:transparent;color:#eee;border:0;border-radius:5px;padding:9px;cursor:pointer}#fileList button:hover{background:#383838}#fileList button.selected{background:#315477}#fileFoot button,#fileHead button{background:#444;color:#fff;border:0;border-radius:6px;padding:8px 12px;cursor:pointer}#fileError{color:#ff9b9b;padding:4px 12px;min-height:22px}
+</style></head><body>
+<div id="tabs"><button id="newtab" title="כרטיסייה חדשה">＋</button></div>
+<div id="bar"><button id="back" title="Back">←</button><button id="fwd" title="Forward">→</button><button id="reload" title="Reload">↻</button><input id="url" placeholder="הקלד כתובת או חפש..." spellcheck="false" autocomplete="off"><button id="translate" title="תרגם את האתר לעברית">תרגם</button><button id="audio">🔇 שמע</button></div>
+<div id="wrap"><canvas id="cv" width="1280" height="800" tabindex="0"></canvas></div><div id="filePicker"><div id="filePanel"><div id="fileHead"><button id="fileUp">↑ Up</button><input id="filePath" value="/" /><button id="fileGo">Go</button><button id="fileSelectCurrent" style="display:none">Select this folder</button></div><div id="fileError"></div><div id="fileList"></div><div id="fileFoot"><span id="fileCount" style="flex:1">No files selected</span><button id="fileCancel">Cancel</button><button id="fileChoose">Choose</button></div></div></div><div id="status"><span id="connection">מתחבר...</span><span id="audioStatus">Audio: initializing</span></div>
+<script>
+const W=1280,H=800,token=window.__RB_TOKEN__||new URLSearchParams(location.search).get('token')||'',tq=token?'token='+encodeURIComponent(token):'';
+const qs=x=>'?'+[x,tq].filter(Boolean).join('&'),cv=document.getElementById('cv'),ctx=cv.getContext('2d'),urlEl=document.getElementById('url');
+const tabsEl=document.getElementById('tabs'),connEl=document.getElementById('connection'),audioStatus=document.getElementById('audioStatus');
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));let mode='connecting',ws=null,wsEverOpened=false,wsFails=0,tabs=[],activeTabId=null,audioAvailable=false,audioOn=false;
+let next=0,drawn=0,queue=[],flushing=false,audioCtx=null,audioNode=null,audioQueue=[],audioOffset=0,audioHttpAbort=null;
+let fileChooserMode='selectSingle',fileDir='/',fileSelected=new Set(),fileIsDirectory=false,filePickerOpen=false;
+function setUrl(u){if(u&&document.activeElement!==urlEl)urlEl.value=u;}
+const filePicker=document.getElementById('filePicker'),filePath=document.getElementById('filePath'),fileList=document.getElementById('fileList'),fileCount=document.getElementById('fileCount'),fileError=document.getElementById('fileError');
+
+// --- File picker: track open state so state polls don't reopen it once dismissed ---
+function showFilePicker(mode,isDirectory=false){
+  fileChooserMode=mode||'selectSingle';
+  fileIsDirectory=!!isDirectory||fileChooserMode==='selectFolder';
+  document.getElementById('fileSelectCurrent').style.display=fileIsDirectory?'inline-block':'none';
+  if(!filePickerOpen){
+    fileSelected.clear();fileDir='/';loadFiles('/');
+    filePicker.classList.add('open');filePickerOpen=true;
+  }
+}
+function hideFilePicker(){filePicker.classList.remove('open');filePickerOpen=false;fileSelected.clear();fileError.textContent='';}
+function closeFilePicker(){if(filePickerOpen){send({t:'cancelFileChooser'});hideFilePicker();}}
+
+async function loadFiles(dir){try{fileError.textContent='';const r=await fetch('files'+qs('path='+encodeURIComponent(dir)),{cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.error||r.status);fileDir=d.path;filePath.value=d.path;fileList.replaceChildren();for(const e of d.entries){const row=document.createElement('div');row.style.display='flex';row.style.gap='6px';const b=document.createElement('button');b.type='button';b.style.flex='1';const checked=fileSelected.has(e.path);b.className=checked?'selected':'';b.textContent=(e.directory?'📁 ':'📄 ')+e.name+(e.directory?'/':'');b.onclick=()=>{if(e.directory){loadFiles(e.path);return;}if(fileChooserMode!=='selectMultiple')fileSelected.clear();if(fileSelected.has(e.path))fileSelected.delete(e.path);else fileSelected.add(e.path);b.classList.toggle('selected',fileSelected.has(e.path));updateFileCount();};row.appendChild(b);if(e.directory){const open=document.createElement('button');open.type='button';open.textContent='Open';open.style.width='auto';open.onclick=()=>loadFiles(e.path);row.appendChild(open);}if(e.directory&&fileIsDirectory){const pick=document.createElement('button');pick.type='button';pick.textContent='Select folder';pick.style.width='auto';pick.onclick=()=>submitFiles(e.path);row.appendChild(pick);}fileList.appendChild(row);}updateFileCount();}catch(e){fileError.textContent='Cannot open folder: '+e.message;}}
+function updateFileCount(){fileCount.textContent=fileSelected.size+' selected';}
+async function submitFiles(directory=null){try{const r=await fetch('choose-file'+qs(''),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files:Array.from(fileSelected),directory})});if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.error||r.status);}hideFilePicker();}catch(e){fileError.textContent=e.message;}}
+document.getElementById('fileUp').onclick=()=>loadFiles(fileDir==='/'?'/':fileDir.split('/').slice(0,-1).join('/')||'/');document.getElementById('fileGo').onclick=()=>loadFiles(filePath.value);filePath.addEventListener('keydown',e=>{if(e.key==='Enter')loadFiles(filePath.value);});document.getElementById('fileChoose').onclick=()=>submitFiles();document.getElementById('fileSelectCurrent').onclick=()=>submitFiles(fileDir);
+// Cancel button ALWAYS cancels (closes the picker and tells the server to forget the chooser)
+document.getElementById('fileCancel').onclick=closeFilePicker;
+
+function renderTabs(){tabsEl.querySelectorAll('.tab').forEach(e=>e.remove());for(const t of tabs){const el=document.createElement('div');el.className='tab'+(t.id===activeTabId?' active':'');el.onclick=()=>send({t:'selectTab',id:t.id});const n=document.createElement('span');n.className='name';n.textContent=t.title||t.url||'כרטיסייה חדשה';el.append(n);const c=document.createElement('button');c.className='close';c.textContent='×';c.onclick=e=>{e.stopPropagation();send({t:'closeTab',id:t.id});};el.append(c);tabsEl.insertBefore(el,document.getElementById('newtab'));}const a=tabs.find(t=>t.id===activeTabId);if(a)setUrl(a.url);}
+// applyState now: (1) never reopens the picker if the user already closed it,
+//                  (2) only opens it when server says fileChooser exists.
+function applyState(s){tabs=s.tabs||[];activeTabId=s.activeTabId;audioAvailable=!!s.audioAvailable;renderTabs();audioStatus.textContent=audioAvailable?(audioOn?'Audio: ON':'Audio: ready'):'Audio: unavailable (install PulseAudio/FFmpeg)';if(s.fileChooser&&!filePickerOpen){showFilePicker(s.fileChooser.mode,s.fileChooser.isDirectory);}else if(!s.fileChooser&&filePickerOpen){hideFilePicker();}}
+async function copyToLocalText(text){if(!text)return;try{if(!navigator.clipboard||!navigator.clipboard.writeText)throw Error('Clipboard API unavailable');await navigator.clipboard.writeText(text);connEl.textContent='הועתק ללוח המקומי';}catch(e){connEl.textContent='האתר העתיק, אך הדפדפן המקומי חסם כתיבה ללוח: '+e.message;console.warn('[clipboard local]',e);}}
+async function pollClipboard(){if(mode!=='http')return;try{const r=await fetch('clipboard'+qs('t='+Date.now()),{cache:'no-store'});if(!r.ok)return;const d=await r.json();for(const item of d.items||[])await copyToLocalText(item.text);}catch{}}
+function startWs(){const u=new URL('ws',location.href);u.protocol=location.protocol==='https:'?'wss:':'ws:';u.search=tq?'?'+tq:'';let opened=false;ws=new WebSocket(u.href);ws.binaryType='arraybuffer';const timer=setTimeout(()=>{if(!opened){console.warn('[remote-browser] WebSocket connection timed out:',u.href);ws.close();}},15000);ws.onopen=()=>{opened=true;wsEverOpened=true;wsFails=0;mode='ws';connEl.textContent='WebSocket connected';clearTimeout(timer);console.info('[remote-browser] WebSocket connected:',u.href);};ws.onerror=e=>{console.error('[remote-browser] WebSocket error:',e);connEl.textContent='WebSocket error (retrying)';};ws.onmessage=async ev=>{if(typeof ev.data==='string'){const m=JSON.parse(ev.data);if(m.type==='state')applyState(m);else if(m.type==='fileChooser')showFilePicker(m.mode,m.isDirectory);else if(m.type==='clipboard'){await copyToLocalText(m.text);}return;}const d=new Uint8Array(ev.data);if(d[0]===1){if(audioOn)queueAudio(d.subarray(1));return;}const b=await createImageBitmap(new Blob([d.subarray(1)],{type:'image/jpeg'}));ctx.drawImage(b,0,0,W,H);b.close();};ws.onclose=e=>{clearTimeout(timer);if(mode==='http')return;console.warn('[remote-browser] WebSocket closed:',{code:e.code,reason:e.reason,wasClean:e.wasClean,opened});if(!opened)wsFails++;if(mode==='ws')mode='connecting';if(!wsEverOpened&&wsFails>=2){startHttp();return;}connEl.textContent='WebSocket disconnected (retrying)';setTimeout(startWs,1500);};}
+// --- HTTP fallback: 6 workers in parallel for higher throughput ---
+async function worker(){for(;;){const k=next++;try{for(;;){const r=await fetch('frame'+qs('n='+k+'&t='+Date.now()),{cache:'no-store'});if(r.status===204)continue;if(!r.ok)throw Error(r.status);const b=await r.arrayBuffer(),s=new DataView(b).getUint32(0);if(s>drawn){const bmp=await createImageBitmap(new Blob([b.slice(4)],{type:'image/jpeg'}));if(s>drawn){drawn=s;ctx.drawImage(bmp,0,0,W,H);}bmp.close();}break;}}catch{await sleep(500);}}}
+async function startHttp(){mode='http';connEl.textContent='HTTP fallback';const st=await fetch('state'+qs('t='+Date.now())).then(r=>r.json()).catch(()=>null);if(st)applyState(st);const r=await fetch('frame'+qs('n=0&t='+Date.now())).catch(()=>null);if(r&&r.ok){const b=await r.arrayBuffer();drawn=new DataView(b).getUint32(0);const bmp=await createImageBitmap(new Blob([b.slice(4)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,W,H);bmp.close();next=drawn+1;}else next=1;
+// 6 parallel frame workers for smoother playback
+for(let i=0;i<6;i++)worker();
+if(audioOn)startHttpAudio();
+// Faster polling for state/clipboard so tab changes and copies feel snappier
+setInterval(pollClipboard,200);setInterval(async()=>{try{applyState(await(await fetch('state'+qs('t='+Date.now()))).json());}catch{}},800);setInterval(async()=>{if(flushing||!queue.length)return;flushing=true;const batch=queue;queue=[];try{await fetch('in'+qs(''),{method:'POST',body:JSON.stringify(batch),keepalive:true});}catch{queue=batch.concat(queue);}flushing=false;},20);}
+const send=o=>{if(mode==='ws'&&ws&&ws.readyState===1){ws.send(JSON.stringify(o));return;}if(mode==='http'){if(o.t==='mouse'&&o.type==='mouseMoved')queue=queue.filter(q=>!(q.t==='mouse'&&q.type==='mouseMoved'));queue.push(o);}};
+startWs();
+document.getElementById('newtab').onclick=()=>send({t:'newTab'});document.getElementById('back').onclick=()=>send({t:'back'});document.getElementById('fwd').onclick=()=>send({t:'forward'});document.getElementById('reload').onclick=()=>send({t:'reload'});
+urlEl.addEventListener('keydown',e=>{if(e.key==='Enter'){send({t:'nav',url:urlEl.value});cv.focus();}});
+document.getElementById('translate').onclick=()=>{const current=urlEl.value.trim();if(!current||current==='about:blank')return;const src=/^https?:\/\//i.test(current)?current:'https://www.google.com/search?q='+encodeURIComponent(current);send({t:'nav',url:'https://translate.google.com/translate?sl=auto&tl=he&u='+encodeURIComponent(src)});};
+let audioPrimed=false;
+async function startHttpAudio(){
+ if(audioHttpAbort)audioHttpAbort.abort();
+ const controller=new AbortController();audioHttpAbort=controller;
+ try{
+  const response=await fetch('audio'+qs(''),{cache:'no-store',signal:controller.signal});
+  if(!response.ok)throw Error('HTTP '+response.status);
+  const reader=response.body.getReader();let pending=new Uint8Array(0);
+  while(audioOn&&!controller.signal.aborted){
+   const part=await reader.read();if(part.done)break;
+   const joined=new Uint8Array(pending.length+part.value.length);joined.set(pending);joined.set(part.value,pending.length);
+   const usable=joined.length&~1;if(usable){queueAudio(joined.subarray(0,usable));}
+   pending=joined.slice(usable);
+  }
+ }catch(e){if(!controller.signal.aborted){audioStatus.textContent='Audio stream error: '+e.message;console.warn('[audio HTTP]',e);}}
+}
+async function toggleAudio(){if(!audioAvailable){audioStatus.textContent='Audio unavailable on this host';return;}if(!audioCtx){audioCtx=new(window.AudioContext||window.webkitAudioContext)({sampleRate:48000});audioNode=audioCtx.createScriptProcessor(2048,0,2);audioNode.onaudioprocess=e=>{const l=e.outputBuffer.getChannelData(0),r=e.outputBuffer.getChannelData(1);l.fill(0);r.fill(0);if(!audioPrimed){if(audioQueue.length<10)return;audioPrimed=true;audioStatus.textContent='Audio: ON';}let i=0;while(i<l.length&&audioQueue.length){const ch=audioQueue[0],n=Math.min(l.length-i,ch.length/2-audioOffset);for(let j=0;j<n;j++){l[i+j]=ch[(audioOffset+j)*2];r[i+j]=ch[(audioOffset+j)*2+1];}i+=n;audioOffset+=n;if(audioOffset>=ch.length/2){audioQueue.shift();audioOffset=0;}}if(i<l.length){audioPrimed=false;audioStatus.textContent='Audio: rebuffering…';}};audioNode.connect(audioCtx.destination);}if(audioOn){audioOn=false;audioPrimed=false;audioQueue=[];audioOffset=0;if(audioHttpAbort){audioHttpAbort.abort();audioHttpAbort=null;}document.getElementById('audio').textContent='🔇 שמע';audioStatus.textContent='Audio: muted';}else{await audioCtx.resume();audioPrimed=false;audioOn=true;document.getElementById('audio').textContent='🔊 השתק';audioStatus.textContent='Audio: buffering…';if(mode==='http')startHttpAudio();}}
+function queueAudio(bytes){const aligned=bytes.slice(),pcm=new Int16Array(aligned.buffer,aligned.byteOffset,Math.floor(aligned.byteLength/2)),f=new Float32Array(pcm.length);for(let i=0;i<pcm.length;i++)f[i]=pcm[i]/32768;audioQueue.push(f);while(audioQueue.length>100){audioQueue.shift();audioOffset=0;}}
+document.getElementById('audio').onclick=toggleAudio;
+function pos(e){const r=cv.getBoundingClientRect();return{x:Math.max(0,Math.min(W-1,Math.round((e.clientX-r.left)*W/r.width))),y:Math.max(0,Math.min(H-1,Math.round((e.clientY-r.top)*H/r.height)))};}
+const mods=e=>(e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0),btn=b=>['left','middle','right'][b]||'none';
+let pressedButton='left',pressedClickCount=1;
+// Pointer capture keeps dragging (including the page scrollbar thumb) alive
+// even when the pointer briefly leaves the canvas.
+cv.addEventListener('pointerdown',e=>{cv.focus();pressedButton=btn(e.button);pressedClickCount=Math.max(1,e.detail||1);try{cv.setPointerCapture(e.pointerId);}catch{}send({t:'mouse',type:'mousePressed',...pos(e),button:pressedButton,buttons:e.buttons,clickCount:pressedClickCount,mods:mods(e)});e.preventDefault();});
+cv.addEventListener('pointerup',e=>{send({t:'mouse',type:'mouseReleased',...pos(e),button:pressedButton,buttons:0,clickCount:pressedClickCount,mods:mods(e)});try{cv.releasePointerCapture(e.pointerId);}catch{}e.preventDefault();});
+cv.addEventListener('pointercancel',e=>{send({t:'mouse',type:'mouseReleased',...pos(e),button:pressedButton,buttons:0,clickCount:pressedClickCount,mods:mods(e)});try{cv.releasePointerCapture(e.pointerId);}catch{}});
+// Lower throttle (16ms -> 8ms) for smoother mouse motion at the cost of more bandwidth
+let lastMove=0;cv.addEventListener('pointermove',e=>{const n=performance.now();if(n-lastMove<8&&e.buttons===0)return;lastMove=n;send({t:'mouse',type:'mouseMoved',...pos(e),button:'none',buttons:e.buttons,mods:mods(e)});});
+cv.addEventListener('wheel',e=>{const factor=e.deltaMode===1?16:e.deltaMode===2?H:1;const clamp=v=>Math.max(-120,Math.min(120,v*factor*0.65));send({t:'wheel',...pos(e),dx:clamp(e.deltaX),dy:clamp(e.deltaY)});e.preventDefault();},{passive:false});cv.addEventListener('contextmenu',e=>e.preventDefault());
+const isPaste=e=>(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='v';function sendKey(dir,e){let text='';if(e.key.length===1&&!e.ctrlKey&&!e.metaKey)text=e.key;else if(e.key==='Enter')text='\r';const cmd={a:'selectAll',c:'copy',x:'cut'}[e.key.toLowerCase()];send({t:'key',dir,key:e.key,code:e.code,vk:e.keyCode,mods:mods(e),text,cmd:(e.ctrlKey||e.metaKey)&&dir==='down'?cmd:undefined});}
+cv.addEventListener('keydown',e=>{if(isPaste(e)){e.preventDefault();if(navigator.clipboard&&navigator.clipboard.readText){navigator.clipboard.readText().then(text=>send({t:'text',text})).catch(()=>{connEl.textContent='אפשר הדבקה עם הרשאת לוח גזירים בדפדפן';});}return;}sendKey('down',e);e.preventDefault();});cv.addEventListener('keyup',e=>{if(isPaste(e))return;sendKey('up',e);e.preventDefault();});
+document.addEventListener('paste',e=>{if(document.activeElement===urlEl)return;send({t:'text',text:e.clipboardData.getData('text')});e.preventDefault();});
+</script></body></html>
